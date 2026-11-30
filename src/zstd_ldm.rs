@@ -162,8 +162,7 @@ pub(crate) fn xxh64(input: &[u8], seed: u64) -> u64 {
 }
 
 /// Streaming `XXH64` state, producing the exact same digest as [`xxh64`].
-#[cfg(feature = "std")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Xxh64State {
     total_len: u64,
     seed: u64,
@@ -175,7 +174,6 @@ pub(crate) struct Xxh64State {
     buf_len: usize,
 }
 
-#[cfg(feature = "std")]
 impl Xxh64State {
     const P1: u64 = 0x9E37_79B1_85EB_CA87;
     const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
@@ -590,6 +588,16 @@ impl LdmState {
         Ok(iend - anchor)
     }
 
+    pub(crate) fn advance_window_base(&mut self, delta: u32) {
+        self.window.base = self.window.base.wrapping_add(delta);
+        if self.window.low_limit < self.window.base {
+            self.window.low_limit = self.window.base;
+        }
+        if self.window.dict_limit < self.window.base {
+            self.window.dict_limit = self.window.base;
+        }
+    }
+
     /// `ZSTD_ldm_generateSequences`: the long-distance matches of the block
     /// `src[istart..istart + src_size]`, in `sequences`.
     pub(crate) fn generate_sequences(
@@ -667,7 +675,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "std")]
     #[test]
     fn streaming_xxh64_matches_oneshot_for_all_chunk_sizes() {
         use super::Xxh64State;

@@ -1,8 +1,8 @@
 # Checks every push and pull request, with the Rust of rust-toolchain.toml: the formatting (the
-# Rust style guide's, by rustfmt), clippy (all targets, all features, and no_std), the
-# documentation and the tests (both debug with overflow checks and release), the golden tests
-# against zstd among them. The comparison with zstd itself (compare/compare.sh) needs its source
-# and is not run here.
+# Rust style guide's, by rustfmt), clippy (all targets, all features, and no_std), bare-metal
+# 32-bit ARM and WebAssembly no_std targets, the documentation, and the tests (both debug with
+# overflow checks and release), the golden tests against zstd among them. The comparison with
+# zstd itself (compare/compare.sh) needs its source and is not run here.
 name: CI
 
 on:
@@ -22,6 +22,7 @@ jobs:
         with:
           toolchain: "1.100"
           components: rustfmt, clippy
+          targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Formatting
         run: cargo fmt --check
@@ -29,6 +30,10 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Clippy (no_std)
         run: cargo clippy --no-default-features --lib -- -D warnings
+      - name: Check (thumbv7em-none-eabihf no_std)
+        run: cargo check --no-default-features --target thumbv7em-none-eabihf
+      - name: Check (wasm32-unknown-unknown no_std)
+        run: cargo check --no-default-features --target wasm32-unknown-unknown
       - name: Documentation
         run: cargo doc --no-deps --all-features
         env:

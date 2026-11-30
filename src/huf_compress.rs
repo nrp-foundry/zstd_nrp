@@ -757,6 +757,45 @@ pub(crate) fn estimate_counted(
     estimate_compressed_size(ctable, &table.count, max_symbol_value)
 }
 
+/// Builds a `HufCTable` directly from decoded Huffman symbol bit-lengths `bits` (for
+/// dictionary compression when `max_nb_bits <= HUF_TABLELOG_MAX`). Returns `(ctable, all_present)`.
+pub(crate) fn build_ctable_from_bits(bits: &[u8], max_nb_bits: u32) -> Option<(HufCTable, bool)> {
+    if bits.is_empty()
+        || bits.len() > HUF_SYMBOLVALUE_MAX as usize + 1
+        || !(1..=HUF_TABLELOG_MAX).contains(&max_nb_bits)
+    {
+        return None;
+    }
+    let mut ctable: HufCTable = [0; 257];
+    let mut nb_per_rank = [0u16; HUF_TABLELOG_MAX as usize + 1];
+    let mut val_per_rank = [0u16; HUF_TABLELOG_MAX as usize + 1];
+    for &b in bits {
+        if u32::from(b) > max_nb_bits {
+            return None;
+        }
+        if b > 0 {
+            nb_per_rank[usize::from(b)] += 1;
+        }
+    }
+    let mut min = 0u16;
+    for n in (1..=max_nb_bits as usize).rev() {
+        val_per_rank[n] = min;
+        min = min.wrapping_add(nb_per_rank[n]) >> 1;
+    }
+    for (s, &b) in bits.iter().enumerate() {
+        ctable[1 + s] = u64::from(b);
+        if b > 0 {
+            let value = val_per_rank[usize::from(b)];
+            val_per_rank[usize::from(b)] = value.wrapping_add(1);
+            set_value(&mut ctable[1 + s], u64::from(value));
+        }
+    }
+    let max_symbol_value = (bits.len() - 1) as u32;
+    write_ctable_header(&mut ctable, max_nb_bits, max_symbol_value);
+    let all_present = bits.len() == 256 && bits.iter().all(|&b| b > 0);
+    Some((ctable, all_present))
+}
+
 /// The description of `ctable` (`HUF_writeCTable_wksp`).
 pub(crate) fn write_table(
     dst: &mut [u8],

@@ -21,7 +21,7 @@ use core::fmt;
 
 use super::clevels::{ZSTD_CLEVEL_DEFAULT, ZSTD_DEFAULT_CPARAMETERS, ZSTD_MAX_CLEVEL};
 use super::common::{
-    CError, CResult, highbit32, is_rle, read16, read32, read64, write_le24, write_le32,
+    CError, CResult, highbit32, is_rle, read16, read32, read64, write_le16, write_le24, write_le32,
 };
 use super::fse_compress::FseCTable;
 use super::hist;
@@ -34,27 +34,28 @@ use super::zstd_compress_sequences::{
     self as sequences, CodedSymbols, FseRepeat, LITERAL_LENGTHS, LL_FSE_LOG, MATCH_LENGTHS, MAX_LL,
     MAX_ML, MAX_OFF, MAX_SEQ, ML_FSE_LOG, OFF_FSE_LOG, OFFSETS, SymbolType, TableState,
 };
+use super::zstd_decompress::Dictionary;
 use super::zstd_double_fast::compress_block_double_fast;
 use super::zstd_fast::compress_block_fast;
 use super::zstd_lazy::{SearchMethod, compress_block_lazy};
 use super::zstd_ldm::LdmState;
-use super::zstd_opt::{compress_block_btultra2, compress_block_opt};
+use super::zstd_opt::{compress_block_btultra2, compress_block_opt, load_dictionary_opt};
 use super::zstd_presplit::split_block;
 use super::{CompressError, Level};
 
 // From `lib/zstd.h` and `lib/common/zstd_internal.h`.
 const ZSTD_MAGICNUMBER: u32 = 0xFD2F_B528;
 const ZSTD_WINDOWLOG_MAX: u32 = 31;
-const ZSTD_WINDOWLOG_ABSOLUTEMIN: u32 = 10;
+pub(crate) const ZSTD_WINDOWLOG_ABSOLUTEMIN: u32 = 10;
 const ZSTD_HASHLOG_MIN: u32 = 6;
-const ZSTD_BLOCKSIZE_MAX: usize = 1 << 17;
+pub(crate) const ZSTD_BLOCKSIZE_MAX: usize = 1 << 17;
 const ZSTD_TARGETLENGTH_MAX: i32 = ZSTD_BLOCKSIZE_MAX as i32;
-const ZSTD_FRAMEHEADERSIZE_MAX: usize = 18;
-const ZSTD_BLOCK_HEADER_SIZE: usize = 3;
+pub(crate) const ZSTD_FRAMEHEADERSIZE_MAX: usize = 18;
+pub(crate) const ZSTD_BLOCK_HEADER_SIZE: usize = 3;
 const MIN_CBLOCK_SIZE: usize = 1 /* litCSize */ + 1 /* RLE or RAW */;
 const MINMATCH: usize = 3;
 const LONGNBSEQ: usize = 0x7F00;
-const BT_RAW: u32 = 0;
+pub(crate) const BT_RAW: u32 = 0;
 const BT_RLE: u32 = 1;
 const BT_COMPRESSED: u32 = 2;
 
@@ -287,6 +288,88 @@ pub(crate) fn get_cparams_internal(
     }
     // Refine parameters based on srcSize.
     adjust_cparams_internal(cp, src_size_hint)
+}
+
+/// `ZSTD_adjustCParams_internal` when a dictionary of `dict_size` bytes is attached.
+pub(crate) fn adjust_cparams_with_dict(
+    mut c_par: CompressionParameters,
+    src_size: u64,
+    dict_size: usize,
+) -> CompressionParameters {
+    const HASH_SIZE_MIN: u32 = 1 << ZSTD_HASHLOG_MIN;
+    const MAX_WINDOW_RESIZE: u64 = 1 << (ZSTD_WINDOWLOG_MAX - 1);
+
+    if dict_size == 0 {
+        return adjust_cparams_internal(c_par, src_size);
+    }
+
+    if src_size <= MAX_WINDOW_RESIZE {
+        let t_size = src_size as u32;
+        let src_log = if t_size < HASH_SIZE_MIN {
+            ZSTD_HASHLOG_MIN
+        } else {
+            highbit32(t_size - 1) + 1
+        };
+        if c_par.window_log > src_log {
+            c_par.window_log = src_log;
+        }
+    }
+    if c_par.window_log < ZSTD_WINDOWLOG_ABSOLUTEMIN {
+        c_par.window_log = ZSTD_WINDOWLOG_ABSOLUTEMIN;
+    }
+
+    let combined = (1u64 << c_par.window_log)
+        .saturating_add(dict_size as u64)
+        .min(1u64 << (ZSTD_WINDOWLOG_MAX - 1));
+    let dict_and_window_log = if combined <= u64::from(HASH_SIZE_MIN) {
+        ZSTD_HASHLOG_MIN
+    } else {
+        highbit32((combined - 1) as u32) + 1
+    };
+    let cycle_log = c_par.chain_log - u32::from(c_par.strategy as u32 >= Strategy::Btlazy2 as u32);
+    if c_par.hash_log > dict_and_window_log + 1 {
+        c_par.hash_log = dict_and_window_log + 1;
+    }
+    if cycle_log > dict_and_window_log {
+        c_par.chain_log -= cycle_log - dict_and_window_log;
+    }
+    c_par
+}
+
+/// `ZSTD_getCParams_internal` with optional dictionary size.
+pub(crate) fn get_cparams_with_dict(
+    compression_level: i32,
+    src_size_hint: u64,
+    dict_size: usize,
+) -> CompressionParameters {
+    if dict_size == 0 {
+        return get_cparams_internal(compression_level, src_size_hint);
+    }
+    let r_size = src_size_hint.saturating_add(dict_size as u64);
+    let table_id = usize::from(r_size <= 256 * 1024)
+        + usize::from(r_size <= 128 * 1024)
+        + usize::from(r_size <= 16 * 1024);
+    let row = if compression_level == 0 {
+        ZSTD_CLEVEL_DEFAULT
+    } else {
+        compression_level.clamp(0, ZSTD_MAX_CLEVEL)
+    };
+    let (window_log, chain_log, hash_log, search_log, min_match, target_length, strategy) =
+        ZSTD_DEFAULT_CPARAMETERS[table_id][row as usize];
+    let mut cp = CompressionParameters {
+        window_log,
+        chain_log,
+        hash_log,
+        search_log,
+        min_match,
+        target_length,
+        strategy,
+    };
+    if compression_level < 0 {
+        let clamped_compression_level = compression_level.max(-ZSTD_TARGETLENGTH_MAX);
+        cp.target_length = (-clamped_compression_level) as u32;
+    }
+    adjust_cparams_with_dict(cp, src_size_hint, dict_size)
 }
 
 /// `ZSTD_minGain`: what a block has to save to be kept compressed.
@@ -1245,10 +1328,44 @@ impl CCtx {
         self.count = [0; MAX_SEQ + 1];
     }
 
-    /// Resets match-finding window and tables for a new streaming chunk while keeping block
-    /// entropy tables and repeat offsets from previous blocks of the same frame.
-    #[cfg(feature = "std")]
-    pub(crate) fn reset_match_state_for_chunk(&mut self) {
+    /// Shifts `window.base` forward by `drop_len` bytes when the caller compacts `drop_len`
+    /// already-compressed bytes from the front of its sliding window buffer.
+    ///
+    /// Existing indices in `hash_table`, `chain_table`, and `hash_table3` remain valid in
+    /// `O(1)` time without rewriting the tables unless `window.base` approaches `u32::MAX`.
+    pub(crate) fn advance_window_base(&mut self, drop_len: usize) {
+        if drop_len == 0 {
+            return;
+        }
+        let delta = drop_len as u32;
+        if self.match_state.window.base > (3 << 29) {
+            // Prevent u32 index overflow on multi-gigabyte streams (> 1.5 GiB) by resetting
+            // match-finder indices back to ZSTD_WINDOW_START_INDEX while keeping entropy state.
+            self.reset_match_tables_keep_entropy();
+            return;
+        }
+        let window = &mut self.match_state.window;
+        window.base = window.base.wrapping_add(delta);
+        if window.low_limit < window.base {
+            window.low_limit = window.base;
+        }
+        if window.dict_limit < window.base {
+            window.dict_limit = window.base;
+        }
+        if self.match_state.loaded_dict_end != 0
+            && self.match_state.loaded_dict_end <= window.low_limit
+        {
+            self.match_state.loaded_dict_end = 0;
+        }
+        if self.match_state.next_to_update < window.low_limit {
+            self.match_state.next_to_update = window.low_limit;
+        }
+        if let Some(ldm) = &mut self.ldm {
+            ldm.advance_window_base(delta);
+        }
+    }
+
+    fn reset_match_tables_keep_entropy(&mut self) {
         let cparams = self.cparams;
         let use_row = row_match_finder_used(&cparams);
         let chain_size = if cparams.strategy != Strategy::Fast && !use_row {
@@ -1285,6 +1402,160 @@ impl CCtx {
             **ldm = LdmState::new(&cparams, self.block_size_max);
         }
         self.ldm_sequences.clear();
+    }
+
+    fn load_dictionary_entropy(&mut self, dict: &Dictionary, prefix_len: usize) {
+        let Some(ce) = dict.compress_entropy() else {
+            return;
+        };
+        if let Some((huf_ct, all_present)) = ce.huf_ctable {
+            self.prev_cblock.entropy.huf.ctable = huf_ct;
+            self.prev_cblock.entropy.huf.repeat_mode = if all_present {
+                HufRepeat::Valid
+            } else {
+                HufRepeat::Check
+            };
+        }
+        self.prev_cblock
+            .entropy
+            .fse
+            .offcode_ctable
+            .clone_from(&ce.of_ctable);
+        let max_possible_off = (1u64 << self.cparams.window_log)
+            .saturating_add(prefix_len as u64)
+            .saturating_add(3);
+        let max_off_code = highbit32(max_possible_off.min(u64::from(u32::MAX)) as u32);
+        self.prev_cblock.entropy.fse.offcode_repeat_mode =
+            if ce.of_all_default_present && max_off_code <= 28 {
+                FseRepeat::Valid
+            } else if ce.of_ctable.table_log > 0 {
+                FseRepeat::Check
+            } else {
+                FseRepeat::None
+            };
+
+        self.prev_cblock
+            .entropy
+            .fse
+            .matchlength_ctable
+            .clone_from(&ce.ml_ctable);
+        self.prev_cblock.entropy.fse.matchlength_repeat_mode = if ce.ml_all_present {
+            FseRepeat::Valid
+        } else if ce.ml_ctable.table_log > 0 {
+            FseRepeat::Check
+        } else {
+            FseRepeat::None
+        };
+
+        self.prev_cblock
+            .entropy
+            .fse
+            .litlength_ctable
+            .clone_from(&ce.ll_ctable);
+        self.prev_cblock.entropy.fse.litlength_repeat_mode = if ce.ll_all_present {
+            FseRepeat::Valid
+        } else if ce.ll_ctable.table_log > 0 {
+            FseRepeat::Check
+        } else {
+            FseRepeat::None
+        };
+
+        let raw_reps = dict.previous_offsets();
+        let max_rep_allowed = dict.as_content().len().max(8) as u64;
+        if raw_reps.iter().all(|&r| r >= 1 && r <= max_rep_allowed) {
+            self.prev_cblock.rep = [raw_reps[0] as u32, raw_reps[1] as u32, raw_reps[2] as u32];
+        }
+    }
+
+    /// Loads `dict`'s entropy tables, repeat offsets, and raw prefix (`prefix`) into this
+    /// context before compressing frame blocks that start at `prefix.len()`.
+    pub(crate) fn load_dictionary(&mut self, dict: &Dictionary, prefix: &[u8]) {
+        self.load_dictionary_entropy(dict, prefix.len());
+        if prefix.len() < 8 {
+            return;
+        }
+        let base = self.match_state.window.base as usize;
+        self.match_state.loaded_dict_end = (prefix.len() + base) as u32;
+        let end_limit = prefix.len() - 8;
+
+        match self.cparams.strategy {
+            Strategy::Fast => {
+                let mls = match self.cparams.min_match {
+                    m @ 5..=7 => m,
+                    _ => 4,
+                };
+                let hlog = self.cparams.hash_log;
+                for pos in 0..end_limit {
+                    self.match_state.hash_table[hash_ptr(prefix, pos, hlog, mls)] =
+                        (pos + base) as u32;
+                }
+                self.match_state.next_to_update = (end_limit + base) as u32;
+            }
+            Strategy::Dfast => {
+                let mls = match self.cparams.min_match {
+                    m @ 5..=7 => m,
+                    _ => 4,
+                };
+                let hl = self.cparams.hash_log;
+                let hs = self.cparams.chain_log;
+                for pos in 0..end_limit {
+                    let idx = (pos + base) as u32;
+                    self.match_state.hash_table[hash_ptr(prefix, pos, hl, 8)] = idx;
+                    self.match_state.chain_table[hash_ptr(prefix, pos, hs, mls)] = idx;
+                }
+                self.match_state.next_to_update = (end_limit + base) as u32;
+            }
+            Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
+                let mls = self.cparams.min_match.clamp(4, 6);
+                if row_match_finder_used(&self.cparams) {
+                    let row_log = self.cparams.search_log.clamp(4, 6);
+                    let row_mask = (1u32 << row_log) - 1;
+                    let hbits = self.match_state.row_hash_log + 8;
+                    let salt = self.match_state.hash_salt;
+                    for pos in 0..end_limit {
+                        let idx = (pos + base) as u32;
+                        let hash = hash_ptr_salted(prefix, pos, hbits, mls, salt);
+                        let rel_row = ((hash >> 8) << row_log) as usize;
+                        let head = &mut self.match_state.tag_table[rel_row];
+                        let mut next = u32::from(*head).wrapping_sub(1) & row_mask;
+                        if next == 0 {
+                            next = row_mask;
+                        }
+                        *head = next as u8;
+                        self.match_state.tag_table[rel_row + next as usize] = (hash & 0xFF) as u8;
+                        self.match_state.hash_table[rel_row + next as usize] = idx;
+                    }
+                } else {
+                    let hlog = self.cparams.hash_log;
+                    let chain_mask = (1u32 << self.cparams.chain_log) - 1;
+                    for pos in 0..end_limit {
+                        let idx = (pos + base) as u32;
+                        let h = hash_ptr(prefix, pos, hlog, mls);
+                        self.match_state.chain_table[(idx & chain_mask) as usize] =
+                            self.match_state.hash_table[h];
+                        self.match_state.hash_table[h] = idx;
+                    }
+                }
+                self.match_state.next_to_update = (end_limit + base) as u32;
+            }
+            Strategy::Btlazy2 => {
+                let mls = self.cparams.min_match.clamp(4, 6);
+                let hlog = self.cparams.hash_log;
+                let bt_mask = (1u32 << (self.cparams.chain_log - 1)) - 1;
+                for pos in 0..end_limit {
+                    let idx = (pos + base) as u32;
+                    let h = hash_ptr(prefix, pos, hlog, mls);
+                    let next_candidate = 2 * (idx & bt_mask) as usize;
+                    self.match_state.chain_table[next_candidate] = self.match_state.hash_table[h];
+                    self.match_state.chain_table[next_candidate + 1] = 1;
+                    self.match_state.hash_table[h] = idx;
+                }
+                self.match_state.next_to_update = (end_limit + base) as u32;
+            }
+            Strategy::Btopt | Strategy::Btultra | Strategy::Btultra2 => {
+                load_dictionary_opt(&mut self.match_state, prefix);
+            }
+        }
     }
 
     /// `ZSTD_literalsCompressionIsDisabled`: the fast strategy with an acceleration leaves
@@ -2041,16 +2312,18 @@ impl CCtx {
         split_block(&src[..block_size_max], split_level)
     }
 
-    /// `ZSTD_compress_frameChunk`: the source as blocks.
-    pub(crate) fn compress_frame_chunk(
+    /// `ZSTD_compress_frameChunk`: compresses `src[start..]` as blocks, keeping `src[..start]`
+    /// available as prefix/dictionary window history.
+    pub(crate) fn compress_frame_chunk_from(
         &mut self,
         dst: &mut [u8],
         src: &[u8],
+        start: usize,
         is_final_chunk: bool,
     ) -> CResult<usize> {
         let block_size_max = self.block_size_max;
-        let mut remaining = src.len();
-        let mut ip = 0usize;
+        let mut remaining = src.len() - start;
+        let mut ip = start;
         let mut op = 0usize;
         let mut dst_capacity = dst.len();
         let max_dist = 1u32 << self.cparams.window_log;
@@ -2064,14 +2337,24 @@ impl CCtx {
                 return Err(CError::DstSizeTooSmall); // not enough space to store compressed block
             }
 
-            // (`ZSTD_overflowCorrectIfNeeded`: the indices of a source this port takes
-            // stay far from where they would need to be brought down.
-            // `ZSTD_checkDictValidity`: there is no dictionary.)
-            // `ZSTD_window_enforceMaxDist`.
+            // `ZSTD_checkDictValidity` + `ZSTD_window_enforceMaxDist`.
             {
                 let window = &mut self.match_state.window;
+                if self.match_state.loaded_dict_end != 0 {
+                    let curr_block_end = (ip + block_size + window.base as usize) as u32;
+                    if curr_block_end.saturating_sub(self.match_state.loaded_dict_end) > max_dist {
+                        let dict_end = self.match_state.loaded_dict_end;
+                        self.match_state.loaded_dict_end = 0;
+                        if window.low_limit < dict_end {
+                            window.low_limit = dict_end;
+                        }
+                        if window.dict_limit < dict_end {
+                            window.dict_limit = dict_end;
+                        }
+                    }
+                }
                 let block_end_idx = (ip + window.base as usize) as u32;
-                if block_end_idx > max_dist {
+                if block_end_idx > max_dist && self.match_state.loaded_dict_end == 0 {
                     let new_low_limit = block_end_idx - max_dist;
                     if window.low_limit < new_low_limit {
                         window.low_limit = new_low_limit;
@@ -2132,12 +2415,13 @@ impl CCtx {
     }
 
     /// `ZSTD_writeFrameHeader`, with optional `Frame_Content_Size`, optional `Content_Checksum`,
-    /// and no dictionary.
-    pub(crate) fn write_frame_header(
+    /// and optional `Dictionary_ID`.
+    pub(crate) fn write_frame_header_with_dict(
         &self,
         dst: &mut [u8],
         pledged_src_size: Option<u64>,
         checksum: bool,
+        dict_id: u32,
     ) -> CResult<usize> {
         let window_size = 1u32 << self.cparams.window_log;
         let (single_segment, fcs_code) = match pledged_src_size {
@@ -2150,9 +2434,20 @@ impl CCtx {
             }
             None => (false, 0),
         };
+        let did_code = if dict_id == 0 {
+            0u32
+        } else if dict_id < 256 {
+            1
+        } else if dict_id < 65_536 {
+            2
+        } else {
+            3
+        };
         let window_log_byte = ((self.cparams.window_log - ZSTD_WINDOWLOG_ABSOLUTEMIN) << 3) as u8;
-        let frame_header_description_byte =
-            ((u32::from(checksum) << 2) + (u32::from(single_segment) << 5) + (fcs_code << 6)) as u8;
+        let frame_header_description_byte = (did_code
+            + (u32::from(checksum) << 2)
+            + (u32::from(single_segment) << 5)
+            + (fcs_code << 6)) as u8;
         let mut pos = 0usize;
 
         if dst.len() < ZSTD_FRAMEHEADERSIZE_MAX {
@@ -2166,6 +2461,21 @@ impl CCtx {
         if !single_segment {
             dst[pos] = window_log_byte;
             pos += 1;
+        }
+        match did_code {
+            0 => {}
+            1 => {
+                dst[pos] = dict_id as u8;
+                pos += 1;
+            }
+            2 => {
+                write_le16(dst, pos, dict_id as u16);
+                pos += 2;
+            }
+            _ => {
+                write_le32(dst, pos, dict_id);
+                pos += 4;
+            }
         }
         if let Some(pledged_src_size) = pledged_src_size {
             match fcs_code {
@@ -2193,6 +2503,16 @@ impl CCtx {
         Ok(pos)
     }
 
+    #[cfg(test)]
+    pub(crate) fn write_frame_header(
+        &self,
+        dst: &mut [u8],
+        pledged_src_size: Option<u64>,
+        checksum: bool,
+    ) -> CResult<usize> {
+        self.write_frame_header_with_dict(dst, pledged_src_size, checksum, 0)
+    }
+
     /// `ZSTD_compressEnd_public` after `ZSTD_compressBegin_internal`: the whole frame.
     fn compress_end(
         &mut self,
@@ -2202,14 +2522,14 @@ impl CCtx {
     ) -> CResult<usize> {
         let pledged = options.include_content_size.then_some(src.len() as u64);
         // `ZSTD_compressContinue_internal`, for a frame and its last chunk.
-        let fh_size = self.write_frame_header(dst, pledged, options.checksum)?;
+        let fh_size = self.write_frame_header_with_dict(dst, pledged, options.checksum, 0)?;
         let mut c_size = fh_size;
         if !src.is_empty() {
             // `ZSTD_window_update`: the source starts at index `ZSTD_WINDOW_START_INDEX`,
             // and is not what came before, there being nothing before.
             self.match_state.next_to_update = self.match_state.window.dict_limit;
 
-            let chunk_size = self.compress_frame_chunk(&mut dst[fh_size..], src, true)?;
+            let chunk_size = self.compress_frame_chunk_from(&mut dst[fh_size..], src, 0, true)?;
             self.consumed_src_size += src.len() as u64;
             self.produced_c_size += (chunk_size + fh_size) as u64;
             c_size += chunk_size;
@@ -2236,20 +2556,136 @@ impl CCtx {
         Ok(c_size)
     }
 
-    #[cfg(feature = "std")]
-    pub(crate) fn new_streaming(level: Level) -> CCtx {
-        let mut cparams = get_cparams_internal(level.get(), 4 << 20);
-        if cparams.window_log > 21 {
-            cparams.window_log = 21;
-            cparams = adjust_cparams_internal(cparams, 2 << 20);
+    /// Compresses a complete frame using `dict` (already loaded via [`Self::load_dictionary`]),
+    /// where `combined[..prefix_len]` is the dictionary prefix and `combined[prefix_len..]` is
+    /// the frame payload.
+    fn compress_end_with_dict(
+        &mut self,
+        dst: &mut [u8],
+        combined: &[u8],
+        prefix_len: usize,
+        options: CompressOptions,
+        dict_id: u32,
+    ) -> CResult<usize> {
+        let src = &combined[prefix_len..];
+        let pledged = options.include_content_size.then_some(src.len() as u64);
+        let fh_size = self.write_frame_header_with_dict(dst, pledged, options.checksum, dict_id)?;
+        let mut c_size = fh_size;
+        if !src.is_empty() {
+            let chunk_size =
+                self.compress_frame_chunk_from(&mut dst[fh_size..], combined, prefix_len, true)?;
+            self.consumed_src_size += src.len() as u64;
+            self.produced_c_size += (chunk_size + fh_size) as u64;
+            c_size += chunk_size;
         }
-        CCtx::new(cparams, 2 << 20)
+        if !self.stage_ending {
+            let c_block_header24 = 1 + (BT_RAW << 1);
+            if dst.len() - c_size < 3 {
+                return Err(CError::DstSizeTooSmall);
+            }
+            write_le24(dst, c_size, c_block_header24);
+            c_size += ZSTD_BLOCK_HEADER_SIZE;
+        }
+        if options.checksum {
+            if dst.len() - c_size < 4 {
+                return Err(CError::DstSizeTooSmall);
+            }
+            let digest = super::zstd_ldm::xxh64(src, 0) as u32;
+            write_le32(dst, c_size, digest);
+            c_size += 4;
+        }
+        Ok(c_size)
     }
 
-    #[cfg(feature = "std")]
+    /// Creates a `CCtx` configured for incremental bounded-window streaming at `level`
+    /// (with optional `max_window_log` cap and optional `dict_size`).
+    pub(crate) fn new_streaming(
+        level: Level,
+        max_window_log: Option<u32>,
+        dict_size: usize,
+    ) -> CCtx {
+        let mut cparams = get_cparams_with_dict(level.get(), 16 << 20, dict_size);
+        if let Some(cap_log) = max_window_log {
+            let clamped = cap_log.clamp(ZSTD_WINDOWLOG_ABSOLUTEMIN, 27);
+            if cparams.window_log > clamped {
+                cparams.window_log = clamped;
+                cparams = adjust_cparams_with_dict(cparams, 1u64 << clamped, dict_size);
+            }
+        }
+        let window_bytes = 1u64 << cparams.window_log;
+        CCtx::new(cparams, window_bytes)
+    }
+
+    pub(crate) fn window_log(&self) -> u32 {
+        self.cparams.window_log
+    }
+
+    pub(crate) fn block_size_max(&self) -> usize {
+        self.block_size_max
+    }
+
+    pub(crate) fn reset_streaming(
+        &mut self,
+        level: Level,
+        max_window_log: Option<u32>,
+        dict_size: usize,
+    ) {
+        let mut cparams = get_cparams_with_dict(level.get(), 16 << 20, dict_size);
+        if let Some(cap_log) = max_window_log {
+            let clamped = cap_log.clamp(ZSTD_WINDOWLOG_ABSOLUTEMIN, 27);
+            if cparams.window_log > clamped {
+                cparams.window_log = clamped;
+                cparams = adjust_cparams_with_dict(cparams, 1u64 << clamped, dict_size);
+            }
+        }
+        let window_bytes = 1u64 << cparams.window_log;
+        self.reset_for_frame(cparams, window_bytes);
+    }
+
     pub(crate) fn record_chunk(&mut self, src_len: usize, c_size: usize) {
         self.consumed_src_size += src_len as u64;
         self.produced_c_size += c_size as u64;
+    }
+
+    /// Trial-parses `combined[prefix_len..]` against preloaded dictionary `combined[..prefix_len]`
+    /// and accumulates literal, offset, match-length, and literal-length symbol counts for
+    /// [`Dictionary::train`].
+    pub(crate) fn collect_sample_stats(
+        &mut self,
+        combined: &[u8],
+        prefix_len: usize,
+        lit_counts: &mut [u32; 256],
+        of_counts: &mut [u32; 32],
+        ml_counts: &mut [u32; 53],
+        ll_counts: &mut [u32; 36],
+    ) {
+        let sample_len = combined.len() - prefix_len;
+        if sample_len == 0 {
+            return;
+        }
+        let chunk_len = sample_len.min(ZSTD_BLOCKSIZE_MAX);
+        if self.build_seq_store(combined, prefix_len, chunk_len) == Ok(true) {
+            for &b in &self.seq_store.lit {
+                lit_counts[b as usize] = lit_counts[b as usize].saturating_add(8);
+            }
+            let whole = self.seq_store.whole();
+            let nb_seq = whole.nb_seq();
+            if nb_seq > 0 {
+                self.seq_store.seq_to_codes(&whole);
+                for i in 0..nb_seq {
+                    let of = (self.seq_store.of_code[i] as usize).min(31);
+                    let ml = (self.seq_store.ml_code[i] as usize).min(52);
+                    let ll = (self.seq_store.ll_code[i] as usize).min(35);
+                    of_counts[of] = of_counts[of].saturating_add(8);
+                    ml_counts[ml] = ml_counts[ml].saturating_add(8);
+                    ll_counts[ll] = ll_counts[ll].saturating_add(8);
+                }
+            }
+        } else {
+            for &b in &combined[prefix_len..prefix_len + chunk_len] {
+                lit_counts[b as usize] = lit_counts[b as usize].saturating_add(8);
+            }
+        }
     }
 }
 
@@ -2257,6 +2693,7 @@ impl CCtx {
 /// calls, avoiding repeated heap allocations.
 pub struct Compressor {
     cctx: Option<CCtx>,
+    dict_buf: Vec<u8>,
 }
 
 impl fmt::Debug for Compressor {
@@ -2278,7 +2715,10 @@ impl Compressor {
     /// use and reused by subsequent calls.
     #[must_use]
     pub const fn new() -> Self {
-        Compressor { cctx: None }
+        Compressor {
+            cctx: None,
+            dict_buf: Vec::new(),
+        }
     }
 
     fn prepare(&mut self, level: Level, src_size: u64) -> &mut CCtx {
@@ -2289,6 +2729,29 @@ impl Compressor {
             self.cctx = Some(CCtx::new(cparams, src_size));
         }
         self.cctx.as_mut().expect("initialized above")
+    }
+
+    fn prepare_with_dict(
+        &mut self,
+        level: Level,
+        src_size: u64,
+        dict: &Dictionary,
+        data: &[u8],
+    ) -> (&mut CCtx, &[u8], usize) {
+        let prefix = dict.as_content();
+        let cparams = get_cparams_with_dict(level.get(), src_size, prefix.len());
+        if let Some(cctx) = &mut self.cctx {
+            cctx.reset_for_frame(cparams, src_size);
+        } else {
+            self.cctx = Some(CCtx::new(cparams, src_size));
+        }
+        self.dict_buf.clear();
+        self.dict_buf.reserve(prefix.len() + data.len());
+        self.dict_buf.extend_from_slice(prefix);
+        self.dict_buf.extend_from_slice(data);
+        let cctx = self.cctx.as_mut().expect("initialized above");
+        cctx.load_dictionary(dict, &self.dict_buf[..prefix.len()]);
+        (cctx, &self.dict_buf, prefix.len())
     }
 
     /// Compresses `data` to one Zstandard frame at `level`, producing output byte-for-byte
@@ -2363,6 +2826,89 @@ impl Compressor {
         let work_dst = if has_bound { &mut dst[..bound] } else { dst };
         let cctx = self.prepare(options.level, data.len() as u64);
         cctx.compress_end(work_dst, data, options)
+            .map_err(|err| match err {
+                CError::DstSizeTooSmall if !has_bound => CompressError::OutputTooSmall,
+                _ => CompressError::Internal,
+            })
+    }
+
+    /// Compresses `data` at `level` using `dictionary` (a formatted RFC 8878 dictionary from
+    /// [`Dictionary::train`] / [`Dictionary::new`] or a raw-content [`Dictionary`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompressError::SourceTooLarge`] if `data` plus dictionary content is 2 GiB or
+    /// larger.
+    pub fn compress_with_dict(
+        &mut self,
+        data: &[u8],
+        level: Level,
+        dictionary: &Dictionary,
+    ) -> Result<Vec<u8>, CompressError> {
+        self.compress_with_dict_and_options(data, CompressOptions::new(level), dictionary)
+    }
+
+    /// Compresses `data` with custom [`CompressOptions`] and `dictionary`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompressError::SourceTooLarge`] if `data` plus dictionary content is 2 GiB or
+    /// larger.
+    pub fn compress_with_dict_and_options(
+        &mut self,
+        data: &[u8],
+        options: CompressOptions,
+        dictionary: &Dictionary,
+    ) -> Result<Vec<u8>, CompressError> {
+        if data.len().saturating_add(dictionary.as_content().len()) >= 1usize << 31 {
+            return Err(CompressError::SourceTooLarge);
+        }
+        let mut dst = vec![0u8; compress_bound(data.len()) + 16];
+        let size = self.compress_into_with_dict_and_options(data, &mut dst, options, dictionary)?;
+        dst.truncate(size);
+        Ok(dst)
+    }
+
+    /// Compresses `data` at `level` using `dictionary` directly into `dst`, returning the
+    /// number of bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompressError::SourceTooLarge`] if `data` plus dictionary content is 2 GiB or
+    /// larger, or [`CompressError::OutputTooSmall`] if `dst` cannot hold the compressed frame.
+    pub fn compress_into_with_dict(
+        &mut self,
+        data: &[u8],
+        dst: &mut [u8],
+        level: Level,
+        dictionary: &Dictionary,
+    ) -> Result<usize, CompressError> {
+        self.compress_into_with_dict_and_options(data, dst, CompressOptions::new(level), dictionary)
+    }
+
+    /// Compresses `data` with `options` and `dictionary` directly into `dst`, returning the
+    /// number of bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompressError::SourceTooLarge`] if `data` plus dictionary content is 2 GiB or
+    /// larger, or [`CompressError::OutputTooSmall`] if `dst` cannot hold the compressed frame.
+    pub fn compress_into_with_dict_and_options(
+        &mut self,
+        data: &[u8],
+        dst: &mut [u8],
+        options: CompressOptions,
+        dictionary: &Dictionary,
+    ) -> Result<usize, CompressError> {
+        if data.len().saturating_add(dictionary.as_content().len()) >= 1usize << 31 {
+            return Err(CompressError::SourceTooLarge);
+        }
+        let bound = compress_bound(data.len()).saturating_add(8);
+        let has_bound = dst.len() >= bound;
+        let work_dst = if has_bound { &mut dst[..bound] } else { dst };
+        let (cctx, combined, prefix_len) =
+            self.prepare_with_dict(options.level, data.len() as u64, dictionary, data);
+        cctx.compress_end_with_dict(work_dst, combined, prefix_len, options, dictionary.id())
             .map_err(|err| match err {
                 CError::DstSizeTooSmall if !has_bound => CompressError::OutputTooSmall,
                 _ => CompressError::Internal,
@@ -2448,6 +2994,71 @@ pub fn compress_into_with_options(
             CError::DstSizeTooSmall if !has_bound => CompressError::OutputTooSmall,
             _ => CompressError::Internal,
         })
+}
+
+/// Compresses `data` to one Zstandard frame at `level` using `dictionary` (`ZSTD_compress_usingCDict`).
+///
+/// When `dictionary` is a formatted RFC 8878 dictionary (for example trained via
+/// [`Dictionary::train`] or [`Dictionary::from_samples`]), its `Dictionary_ID`, pre-trained
+/// Huffman literal table, FSE sequence tables, repeat offsets, and raw content prefix are all
+/// used, dramatically improving compression ratios on small structured payloads.
+///
+/// # Errors
+///
+/// Returns [`CompressError::SourceTooLarge`] if `data` plus dictionary content is 2 GiB or
+/// more.
+pub fn compress_with_dict(
+    data: &[u8],
+    level: Level,
+    dictionary: &Dictionary,
+) -> Result<Vec<u8>, CompressError> {
+    Compressor::new().compress_with_dict(data, level, dictionary)
+}
+
+/// Compresses `data` to one Zstandard frame with custom [`CompressOptions`] and `dictionary`.
+///
+/// # Errors
+///
+/// Returns [`CompressError::SourceTooLarge`] if `data` plus dictionary content is 2 GiB or
+/// more.
+pub fn compress_with_dict_and_options(
+    data: &[u8],
+    options: CompressOptions,
+    dictionary: &Dictionary,
+) -> Result<Vec<u8>, CompressError> {
+    Compressor::new().compress_with_dict_and_options(data, options, dictionary)
+}
+
+/// Compresses `data` at `level` using `dictionary` directly into `dst`, returning the number
+/// of bytes written.
+///
+/// # Errors
+///
+/// Returns [`CompressError::SourceTooLarge`] if `data` plus dictionary content is 2 GiB or
+/// more, or [`CompressError::OutputTooSmall`] if `dst` cannot hold the compressed frame.
+pub fn compress_into_with_dict(
+    data: &[u8],
+    dst: &mut [u8],
+    level: Level,
+    dictionary: &Dictionary,
+) -> Result<usize, CompressError> {
+    Compressor::new().compress_into_with_dict(data, dst, level, dictionary)
+}
+
+/// Compresses `data` with custom [`CompressOptions`] and `dictionary` directly into `dst`,
+/// returning the number of bytes written.
+///
+/// # Errors
+///
+/// Returns [`CompressError::SourceTooLarge`] if `data` plus dictionary content is 2 GiB or
+/// more, or [`CompressError::OutputTooSmall`] if `dst` cannot hold the compressed frame.
+pub fn compress_into_with_dict_and_options(
+    data: &[u8],
+    dst: &mut [u8],
+    options: CompressOptions,
+    dictionary: &Dictionary,
+) -> Result<usize, CompressError> {
+    Compressor::new().compress_into_with_dict_and_options(data, dst, options, dictionary)
 }
 
 #[cfg(test)]

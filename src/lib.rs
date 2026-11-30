@@ -1,12 +1,18 @@
 //! Zstandard compression in pure, safe Rust: a native port of
-//! [zstd](https://github.com/facebook/zstd) v1.5.7, its compressor and its reference decoder.
+//! [zstd](https://github.com/facebook/zstd) v1.5.7, its compressor and its reference decoder,
+//! extended with bounded-window `#![no_std]` streaming and pure-Rust RFC 8878 dictionary
+//! training.
 //!
 //! - [`compress`] compresses to one Zstandard frame at a [`Level`], producing the frames
 //!   `ZSTD_compress` produces, byte for byte, at every level, with all nine strategies,
 //!   block splitting, long-distance matching and the entropy coders. [`compress_with_options`]
-//!   adds `XXH64` content checksums and optional header content sizes, [`compress_into`]
-//!   writes directly into a caller slice, and [`Compressor`] reuses working tables across
-//!   calls.
+//!   adds `XXH64` content checksums and optional header content sizes, [`compress_with_dict`]
+//!   compresses using a formatted or raw [`Dictionary`], [`compress_into`] writes directly into
+//!   a caller slice, and [`Compressor`] reuses working tables across calls.
+//!
+//! - [`Dictionary::train`] and [`Dictionary::from_samples`] build 100% RFC 8878 compliant
+//!   formatted Zstandard dictionaries (`0xEC30A437` magic, `XXH64` `Dictionary_ID`, trained
+//!   Huffman and FSE tables, and `FASTCOVER`-selected raw content) from sample records.
 //!
 //! - [`decompress`] decompresses a frame, and [`decompress_with_dict`] one compressed with a
 //!   [`Dictionary`]: the port of the reference decoder that comes with zstd
@@ -15,9 +21,10 @@
 //!   skippable frames, and concatenated streams, while [`Decompressor`] and
 //!   [`decompress_into`] avoid repeated allocations.
 //!
-//! - [`decompressed_size`] and [`frame_dict_id`] inspect a frame's header, and (with the
-//!   default `std` feature) `io::Encoder` and `io::Decoder` provide streaming
-//!   `std::io::Write` / `std::io::Read` adapters.
+//! - [`stream::StreamCompressor`] and [`stream::StreamDecompressor`] provide true
+//!   bounded-window (`O(window_size)`) incremental streaming in `#![no_std]` + `alloc`, and
+//!   (with the default `std` feature) [`io::Encoder`] and [`io::Decoder`] wrap any
+//!   `std::io::Write` / `std::io::Read` directly on top of them.
 //!
 //! ```
 //! use zstd_nrp::{Level, compress, decompress};
@@ -35,6 +42,7 @@
 //! `zstd_compress` the frame and its blocks.
 
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -45,11 +53,14 @@ mod clevels;
 mod common;
 #[doc(hidden)]
 pub mod compare_hooks;
+mod dict_train;
 mod fse_compress;
 mod hist;
 mod huf_compress;
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod io;
+pub mod stream;
 mod zstd_compress;
 mod zstd_compress_literals;
 mod zstd_compress_sequences;
@@ -61,15 +72,18 @@ mod zstd_ldm;
 mod zstd_opt;
 mod zstd_presplit;
 
+pub use dict_train::TrainError;
+pub use stream::{StreamCompressor, StreamDecompressor, StreamProgress};
 pub use zstd_compress::{
     CompressOptions, Compressor, checked_compress_bound, compress, compress_bound, compress_into,
-    compress_into_with_options, compress_with_options,
+    compress_into_with_dict, compress_into_with_dict_and_options, compress_into_with_options,
+    compress_with_dict, compress_with_dict_and_options, compress_with_options,
 };
 pub use zstd_decompress::{
-    DecompressError, DecompressErrorKind, DecompressOptions, Decompressor, Dictionary, decompress,
-    decompress_frame, decompress_frame_with_options, decompress_into, decompress_into_with_options,
-    decompress_stream, decompress_with_dict, decompress_with_options, decompressed_size,
-    frame_dict_id,
+    DEFAULT_MAX_WINDOW_LOG, DecompressError, DecompressErrorKind, DecompressOptions, Decompressor,
+    Dictionary, decompress, decompress_frame, decompress_frame_with_options, decompress_into,
+    decompress_into_with_options, decompress_stream, decompress_with_dict, decompress_with_options,
+    decompressed_size, frame_dict_id,
 };
 
 use core::fmt;
@@ -164,6 +178,9 @@ pub enum CompressError {
     /// The destination slice passed to [`compress_into`] or [`Compressor::compress_into`] was
     /// too small to hold the compressed frame.
     OutputTooSmall,
+    /// [`StreamCompressor::update`] or [`StreamCompressor::flush_block`] was called after the
+    /// frame was already finalized with [`StreamCompressor::finish`].
+    AlreadyFinished,
     /// The compressor ran out of room in an output of `ZSTD_compressBound` bytes, which no
     /// input should make it do; this would be a bug in the port.
     Internal,
@@ -174,6 +191,9 @@ impl fmt::Display for CompressError {
         f.write_str(match self {
             CompressError::SourceTooLarge => "the data is too large to compress (2 GiB or more)",
             CompressError::OutputTooSmall => "destination buffer is too small for compressed frame",
+            CompressError::AlreadyFinished => {
+                "streaming zstd frame has already been finished (call reset() for a new frame)"
+            }
             CompressError::Internal => "the compressor failed (a bug in zstd_nrp)",
         })
     }
@@ -182,12 +202,14 @@ impl fmt::Display for CompressError {
 impl core::error::Error for CompressError {}
 
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 impl From<CompressError> for std::io::Error {
     fn from(err: CompressError) -> Self {
         let kind = match err {
             CompressError::SourceTooLarge | CompressError::OutputTooSmall => {
                 std::io::ErrorKind::InvalidInput
             }
+            CompressError::AlreadyFinished => std::io::ErrorKind::BrokenPipe,
             CompressError::Internal => std::io::ErrorKind::Other,
         };
         std::io::Error::new(kind, err)
@@ -222,3 +244,8 @@ struct ReadmeDoctests;
 #[cfg(doctest)]
 #[doc = include_str!("../docs/guide.md")]
 struct GuideDoctests;
+
+/// The Performance doc's examples, compiled and run as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/performance.md")]
+struct PerformanceDoctests;

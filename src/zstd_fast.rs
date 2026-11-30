@@ -7,8 +7,8 @@
 
 use super::common::read32;
 use super::zstd_compress::{
-    HASH_READ_SIZE, K_SEARCH_STRENGTH, MatchState, REPCODE1_TO_OFFBASE, SeqStore,
-    ZSTD_WINDOW_START_INDEX, count, get_lowest_prefix_index, hash_ptr, offset_to_offbase,
+    HASH_READ_SIZE, K_SEARCH_STRENGTH, MatchState, REPCODE1_TO_OFFBASE, SeqStore, count,
+    get_lowest_prefix_index, hash_ptr, offset_to_offbase,
 };
 
 /// What ends the search for a match from one place.
@@ -34,8 +34,8 @@ pub(crate) fn compress_block_fast(
     istart: usize,
     src_size: usize,
 ) -> usize {
-    const BASE: usize = ZSTD_WINDOW_START_INDEX as usize;
     const K_STEP_INCR: usize = 1 << (K_SEARCH_STRENGTH - 1);
+    let base = ms.window.base as usize;
     // (The original has one copy of the function per minimum match, and two ways to read a
     // candidate, with a branch or without; they give the same matches.)
     let mls = match ms.cparams.min_match {
@@ -47,10 +47,10 @@ pub(crate) fn compress_block_fast(
     // min 2
     let step_size =
         (ms.cparams.target_length + u32::from(ms.cparams.target_length == 0) + 1) as usize;
-    // `base + index` is `index - BASE` here, and `ptr - base` is `ptr + BASE`.
-    let end_index = (istart + BASE + src_size) as u32;
+    // `base + index` is `index - base` here, and `ptr - base` is `ptr + base`.
+    let end_index = (istart + base + src_size) as u32;
     let prefix_start_index = get_lowest_prefix_index(ms, end_index, window_log);
-    let prefix_start = prefix_start_index as usize - BASE;
+    let prefix_start = prefix_start_index as usize - base;
     let iend = istart + src_size;
     // `ilimit` is `iend - HASH_READ_SIZE`, which can be before the block: the comparisons
     // with it have the eight bytes on the other side.
@@ -65,7 +65,7 @@ pub(crate) fn compress_block_fast(
 
     ip0 += usize::from(ip0 == prefix_start);
     {
-        let curr = (ip0 + BASE) as u32;
+        let curr = (ip0 + base) as u32;
         let window_low = get_lowest_prefix_index(ms, curr, window_log);
         let max_rep = curr - window_low;
         if rep_offset2 > max_rep {
@@ -82,7 +82,7 @@ pub(crate) fn compress_block_fast(
     // `ZSTD_match4Found_branch`.
     let match_found = |current_ptr: usize, match_idx: u32| -> bool {
         match_idx >= prefix_start_index
-            && read32(src, current_ptr) == read32(src, match_idx as usize - BASE)
+            && read32(src, current_ptr) == read32(src, match_idx as usize - base)
     };
 
     // start. Outer search loop.
@@ -113,7 +113,7 @@ pub(crate) fn compress_block_fast(
             let rval = read32(src, ip2 - rep_offset1 as usize);
 
             // Write back the table entry.
-            current0 = (ip0 + BASE) as u32;
+            current0 = (ip0 + base) as u32;
             hash_table[hash0] = current0;
 
             // Check the repeat offset at ip[2].
@@ -128,7 +128,7 @@ pub(crate) fn compress_block_fast(
 
                 // Write the next hash table entry: it's already calculated. This write is
                 // known to be safe because ip1 is before the repeat offset match.
-                hash_table[hash1] = (ip1 + BASE) as u32;
+                hash_table[hash1] = (ip1 + base) as u32;
 
                 break Found::Repeat;
             }
@@ -137,7 +137,7 @@ pub(crate) fn compress_block_fast(
                 // Write the next hash table entry (it's already calculated). This write is
                 // known to be safe because ip1 == ip0 + 1, so searching backwards is known
                 // to succeed.
-                hash_table[hash1] = (ip1 + BASE) as u32;
+                hash_table[hash1] = (ip1 + base) as u32;
 
                 break Found::Offset;
             }
@@ -155,7 +155,7 @@ pub(crate) fn compress_block_fast(
             ip2 = ip3;
 
             // Write back the table entry.
-            current0 = (ip0 + BASE) as u32;
+            current0 = (ip0 + base) as u32;
             hash_table[hash0] = current0;
 
             if match_found(ip0, match_idx) {
@@ -164,7 +164,7 @@ pub(crate) fn compress_block_fast(
                     // Avoid writing an index if it's >= position where the search will
                     // resume. The minimum possible match has length 4, so the search can
                     // resume at ip0 + 4.
-                    hash_table[hash1] = (ip1 + BASE) as u32;
+                    hash_table[hash1] = (ip1 + base) as u32;
                 }
                 break Found::Offset;
             }
@@ -198,7 +198,7 @@ pub(crate) fn compress_block_fast(
             Found::Offset => {
                 // offset. Requires: ip0, idx.
                 // Compute the offset code.
-                match0 = match_idx as usize - BASE;
+                match0 = match_idx as usize - base;
                 rep_offset2 = rep_offset1;
                 rep_offset1 = (ip0 - match0) as u32;
                 offcode = offset_to_offbase(rep_offset1);
@@ -227,10 +227,10 @@ pub(crate) fn compress_block_fast(
         // Fill the table and check for an immediate repeat code.
         if ip0 + HASH_READ_SIZE <= iend {
             // Fill the table.
-            let pos = current0 as usize - BASE + 2;
+            let pos = current0 as usize - base + 2;
             // here because current+2 could be > iend-8
             hash_table[hash_ptr(src, pos, hlog, mls)] = current0 + 2;
-            hash_table[hash_ptr(src, ip0 - 2, hlog, mls)] = (ip0 - 2 + BASE) as u32;
+            hash_table[hash_ptr(src, ip0 - 2, hlog, mls)] = (ip0 - 2 + base) as u32;
 
             if rep_offset2 > 0 {
                 while (ip0 + HASH_READ_SIZE <= iend)
@@ -240,7 +240,7 @@ pub(crate) fn compress_block_fast(
                     let r_length = count(src, ip0 + 4, ip0 + 4 - rep_offset2 as usize, iend) + 4;
                     // swap rep_offset2 <=> rep_offset1
                     core::mem::swap(&mut rep_offset1, &mut rep_offset2);
-                    hash_table[hash_ptr(src, ip0, hlog, mls)] = (ip0 + BASE) as u32;
+                    hash_table[hash_ptr(src, ip0, hlog, mls)] = (ip0 + base) as u32;
                     ip0 += r_length;
                     seq_store.store_seq(src, anchor, 0, REPCODE1_TO_OFFBASE, r_length);
                     anchor = ip0;

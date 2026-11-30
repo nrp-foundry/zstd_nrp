@@ -1220,6 +1220,25 @@ fn init_stats_ultra(
     ms.next_to_update = ms.window.dict_limit;
 }
 
+/// Populates the optimal parser's binary tree (and optional 3-byte hash table) over a
+/// dictionary prefix `prefix[..prefix_len]`.
+pub(crate) fn load_dictionary_opt(ms: &mut MatchState, prefix: &[u8]) {
+    let prefix_len = prefix.len();
+    if prefix_len < 8 {
+        return;
+    }
+    let base = ms.window.base as usize;
+    let mls = ms.cparams.min_match.clamp(3, 6);
+    let end_limit = prefix_len - 8;
+    if ms.hash_log3 > 0 {
+        let hash_log3 = ms.hash_log3;
+        for pos in 0..end_limit {
+            ms.hash_table3[hash3_ptr(prefix, pos, hash_log3)] = (pos + base) as u32;
+        }
+    }
+    update_tree_internal(ms, prefix, end_limit, prefix_len, mls);
+}
+
 /// `ZSTD_compressBlock_btultra2`: as `btultra`, with a first pass over the first block of
 /// the frame to collect statistics, which seed the second. `ldm` the long-distance matches
 /// for the block, if there are any.

@@ -83,8 +83,13 @@ impl From<DecompressError> for std::io::Error {
 
 type R<T> = Result<T, DecompressError>;
 
+/// Default maximum `window_log` accepted by [`DecompressOptions::new`], [`StreamDecompressor`](crate::StreamDecompressor),
+/// and `io::Decoder`: `27` (`1 << 27` = 128 MiB, matching Zstandard's standard limit and level 22).
+pub const DEFAULT_MAX_WINDOW_LOG: u32 = 27;
+
 /// Options for decompressing Zstandard frames and streams with [`decompress_with_options`],
-/// [`decompress_frame_with_options`], [`Decompressor`], or `io::Decoder`.
+/// [`decompress_frame_with_options`], [`Decompressor`], [`StreamDecompressor`](crate::StreamDecompressor),
+/// or `io::Decoder`.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DecompressOptions {
@@ -96,12 +101,16 @@ pub struct DecompressOptions {
     /// `128 KiB`, and sequence backreference `offset` must be non-zero (defaults to `false`).
     pub strict: bool,
     /// Decode all concatenated frames until the end of the input slice rather than stopping
-    /// after the first frame (defaults to `false`; [`decompress_stream`] and `io::Decoder`
-    /// enable this by default).
+    /// after the first frame (defaults to `false`; [`decompress_stream`],
+    /// [`StreamDecompressor::new`](crate::StreamDecompressor::new), and `io::Decoder` enable
+    /// this by default).
     pub multi_frame: bool,
     /// Recognize and skip skippable frames (`0x184D2A50..=0x184D2A5F`) rather than rejecting
     /// their magic numbers (defaults to `true`).
     pub allow_skippable: bool,
+    /// Maximum base-2 logarithm of the frame history window (`1 << max_window_log` bytes)
+    /// allowed when decoding (defaults to [`DEFAULT_MAX_WINDOW_LOG`] = `27`, i.e., `128 MiB`).
+    pub max_window_log: u32,
 }
 
 impl Default for DecompressOptions {
@@ -112,7 +121,7 @@ impl Default for DecompressOptions {
 
 impl DecompressOptions {
     /// Default options: `verify_checksum: true`, `strict: false`, `multi_frame: false`,
-    /// `allow_skippable: true`.
+    /// `allow_skippable: true`, `max_window_log: 27` (`128 MiB`).
     #[must_use]
     pub const fn new() -> Self {
         DecompressOptions {
@@ -120,11 +129,12 @@ impl DecompressOptions {
             strict: false,
             multi_frame: false,
             allow_skippable: true,
+            max_window_log: DEFAULT_MAX_WINDOW_LOG,
         }
     }
 
     /// Strict RFC 8878 options (`verify_checksum: true`, `strict: true`,
-    /// `multi_frame: false`, `allow_skippable: true`).
+    /// `multi_frame: false`, `allow_skippable: true`, `max_window_log: 27`).
     #[must_use]
     pub const fn strict() -> Self {
         DecompressOptions {
@@ -132,6 +142,7 @@ impl DecompressOptions {
             strict: true,
             multi_frame: false,
             allow_skippable: true,
+            max_window_log: DEFAULT_MAX_WINDOW_LOG,
         }
     }
 
@@ -143,6 +154,7 @@ impl DecompressOptions {
             strict: false,
             multi_frame: false,
             allow_skippable: false,
+            max_window_log: 31,
         }
     }
 
@@ -172,6 +184,23 @@ impl DecompressOptions {
     pub const fn with_skippable(mut self, allow_skippable: bool) -> Self {
         self.allow_skippable = allow_skippable;
         self
+    }
+
+    /// Sets the maximum allowed window log (`1 << max_window_log` bytes).
+    #[must_use]
+    pub const fn with_max_window_log(mut self, max_window_log: u32) -> Self {
+        self.max_window_log = max_window_log;
+        self
+    }
+
+    /// Converts [`Self::max_window_log`] to a byte limit, saturating at `usize::MAX`.
+    #[must_use]
+    pub(crate) const fn max_window_bytes(self) -> usize {
+        if self.max_window_log >= usize::BITS {
+            usize::MAX
+        } else {
+            1usize << self.max_window_log
+        }
     }
 }
 
@@ -230,8 +259,159 @@ fn content_size_mismatch<T>() -> R<T> {
 
 /*** IO STREAM OPERATIONS *************/
 
-/// `ostream_t`: destination sink (either a growable `Vec<u8>` bounded by `remaining` or a
-/// fixed `&mut [u8]` slice) written forward.
+/// Bounded circular LZ77 history window used by [`crate::StreamDecompressor`].
+///
+/// Grows lazily up to `cap` bytes as output is produced and then wraps in-place in `O(cap)`
+/// memory regardless of total uncompressed stream length.
+#[derive(Clone, Default)]
+pub(crate) struct RingWindow {
+    buf: Vec<u8>,
+    cap: usize,
+    write_pos: usize,
+}
+
+impl RingWindow {
+    pub(crate) fn reset_for_frame(&mut self, cap: usize) {
+        self.buf.clear();
+        self.cap = cap;
+        self.write_pos = 0;
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    pub(crate) fn push_byte(&mut self, byte: u8) {
+        if self.cap == 0 {
+            return;
+        }
+        if self.buf.len() < self.cap {
+            self.buf.push(byte);
+            self.write_pos = if self.buf.len() == self.cap {
+                0
+            } else {
+                self.buf.len()
+            };
+        } else {
+            self.buf[self.write_pos] = byte;
+            self.write_pos += 1;
+            if self.write_pos == self.cap {
+                self.write_pos = 0;
+            }
+        }
+    }
+
+    pub(crate) fn push_slice(&mut self, data: &[u8]) {
+        if self.cap == 0 || data.is_empty() {
+            return;
+        }
+        if data.len() >= self.cap {
+            let tail = &data[data.len() - self.cap..];
+            self.buf.clear();
+            self.buf.extend_from_slice(tail);
+            self.write_pos = 0;
+            return;
+        }
+        if self.buf.len() < self.cap {
+            let space = self.cap - self.buf.len();
+            let first = data.len().min(space);
+            self.buf.extend_from_slice(&data[..first]);
+            let rest = &data[first..];
+            if rest.is_empty() {
+                self.write_pos = if self.buf.len() == self.cap {
+                    0
+                } else {
+                    self.buf.len()
+                };
+            } else {
+                self.buf[..rest.len()].copy_from_slice(rest);
+                self.write_pos = rest.len();
+            }
+        } else {
+            let first = data.len().min(self.cap - self.write_pos);
+            self.buf[self.write_pos..self.write_pos + first].copy_from_slice(&data[..first]);
+            let rest = &data[first..];
+            if rest.is_empty() {
+                self.write_pos += first;
+                if self.write_pos == self.cap {
+                    self.write_pos = 0;
+                }
+            } else {
+                self.buf[..rest.len()].copy_from_slice(rest);
+                self.write_pos = rest.len();
+            }
+        }
+    }
+
+    pub(crate) fn fill_bytes(&mut self, count: usize, byte: u8) {
+        if self.cap == 0 || count == 0 {
+            return;
+        }
+        if count >= self.cap {
+            self.buf.clear();
+            self.buf.resize(self.cap, byte);
+            self.write_pos = 0;
+            return;
+        }
+        if self.buf.len() < self.cap {
+            let space = self.cap - self.buf.len();
+            let first = count.min(space);
+            self.buf.resize(self.buf.len() + first, byte);
+            let rest = count - first;
+            if rest == 0 {
+                self.write_pos = if self.buf.len() == self.cap {
+                    0
+                } else {
+                    self.buf.len()
+                };
+            } else {
+                self.buf[..rest].fill(byte);
+                self.write_pos = rest;
+            }
+        } else {
+            let first = count.min(self.cap - self.write_pos);
+            self.buf[self.write_pos..self.write_pos + first].fill(byte);
+            let rest = count - first;
+            if rest == 0 {
+                self.write_pos += first;
+                if self.write_pos == self.cap {
+                    self.write_pos = 0;
+                }
+            } else {
+                self.buf[..rest].fill(byte);
+                self.write_pos = rest;
+            }
+        }
+    }
+
+    /// Appends `len` bytes (`len <= offset <= self.len()`) starting `offset` bytes back in the
+    /// circular buffer onto `out`.
+    pub(crate) fn copy_back_to_vec(&self, offset: usize, len: usize, out: &mut Vec<u8>) {
+        if len == 0 {
+            return;
+        }
+        if self.buf.len() < self.cap {
+            let start = self.write_pos - offset;
+            out.extend_from_slice(&self.buf[start..start + len]);
+        } else {
+            let start = if self.write_pos >= offset {
+                self.write_pos - offset
+            } else {
+                self.cap - (offset - self.write_pos)
+            };
+            let first = len.min(self.cap - start);
+            out.extend_from_slice(&self.buf[start..start + first]);
+            if first < len {
+                out.extend_from_slice(&self.buf[..len - first]);
+            }
+        }
+    }
+}
+
+/// `ostream_t`: destination sink (a growable `Vec<u8>`, a fixed `&mut [u8]` slice, or a
+/// streaming `(Vec<u8>, RingWindow)` pair) written forward.
 enum OStream<'o> {
     Vec {
         out: &'o mut Vec<u8>,
@@ -240,6 +420,12 @@ enum OStream<'o> {
     Slice {
         dst: &'o mut [u8],
         pos: usize,
+    },
+    Ring {
+        out: &'o mut Vec<u8>,
+        frame_out_start: usize,
+        ring: &'o mut RingWindow,
+        remaining: u64,
     },
 }
 
@@ -380,18 +566,33 @@ impl<'o> OStream<'o> {
         OStream::Slice { dst, pos: 0 }
     }
 
+    fn from_ring(
+        out: &'o mut Vec<u8>,
+        frame_out_start: usize,
+        ring: &'o mut RingWindow,
+        remaining: u64,
+    ) -> OStream<'o> {
+        OStream::Ring {
+            out,
+            frame_out_start,
+            ring,
+            remaining,
+        }
+    }
+
     #[inline]
-    fn remaining(&self) -> usize {
+    fn remaining(&self) -> u64 {
         match self {
-            OStream::Vec { remaining, .. } => *remaining,
-            OStream::Slice { dst, pos } => dst.len() - *pos,
+            OStream::Vec { remaining, .. } => *remaining as u64,
+            OStream::Slice { dst, pos } => (dst.len() - *pos) as u64,
+            OStream::Ring { remaining, .. } => *remaining,
         }
     }
 
     #[inline]
     fn current_len(&self) -> usize {
         match self {
-            OStream::Vec { out, .. } => out.len(),
+            OStream::Vec { out, .. } | OStream::Ring { out, .. } => out.len(),
             OStream::Slice { pos, .. } => *pos,
         }
     }
@@ -399,7 +600,7 @@ impl<'o> OStream<'o> {
     #[inline]
     fn slice_from(&self, start: usize) -> &[u8] {
         match self {
-            OStream::Vec { out, .. } => &out[start..],
+            OStream::Vec { out, .. } | OStream::Ring { out, .. } => &out[start..],
             OStream::Slice { dst, pos } => &dst[start..*pos],
         }
     }
@@ -421,6 +622,20 @@ impl<'o> OStream<'o> {
                 }
                 dst[*pos] = symb;
                 *pos += 1;
+                Ok(())
+            }
+            OStream::Ring {
+                out,
+                ring,
+                remaining,
+                ..
+            } => {
+                if *remaining == 0 {
+                    return out_size();
+                }
+                out.push(symb);
+                ring.push_byte(symb);
+                *remaining -= 1;
                 Ok(())
             }
         }
@@ -445,6 +660,20 @@ impl<'o> OStream<'o> {
                 *pos += data.len();
                 Ok(())
             }
+            OStream::Ring {
+                out,
+                ring,
+                remaining,
+                ..
+            } => {
+                if (data.len() as u64) > *remaining {
+                    return out_size();
+                }
+                out.extend_from_slice(data);
+                ring.push_slice(data);
+                *remaining -= data.len() as u64;
+                Ok(())
+            }
         }
     }
 
@@ -467,12 +696,26 @@ impl<'o> OStream<'o> {
                 *pos += count;
                 Ok(())
             }
+            OStream::Ring {
+                out,
+                ring,
+                remaining,
+                ..
+            } => {
+                if (count as u64) > *remaining {
+                    return out_size();
+                }
+                out.resize(out.len() + count, byte);
+                ring.fill_bytes(count, byte);
+                *remaining -= count as u64;
+                Ok(())
+            }
         }
     }
 
     #[inline]
     fn reserve_check(&self, len: usize) -> R<()> {
-        if len > self.remaining() {
+        if (len as u64) > self.remaining() {
             return out_size();
         }
         Ok(())
@@ -492,6 +735,23 @@ impl<'o> OStream<'o> {
             let byte = match self {
                 OStream::Vec { out, .. } => out[out.len() - 1],
                 OStream::Slice { dst, pos } => dst[*pos - 1],
+                OStream::Ring {
+                    out,
+                    frame_out_start,
+                    ring,
+                    ..
+                } => {
+                    if out.len() > *frame_out_start {
+                        out[out.len() - 1]
+                    } else {
+                        if ring.len() == 0 {
+                            return corruption();
+                        }
+                        let mut one = Vec::with_capacity(1);
+                        ring.copy_back_to_vec(1, 1, &mut one);
+                        one[0]
+                    }
+                }
             };
             return self.fill_bytes(match_length, byte);
         }
@@ -529,7 +789,56 @@ impl<'o> OStream<'o> {
                 }
                 Ok(())
             }
+            OStream::Ring {
+                out,
+                frame_out_start,
+                ring,
+                remaining,
+            } => Self::copy_periodic_ring(
+                out,
+                *frame_out_start,
+                ring,
+                remaining,
+                offset,
+                match_length,
+            ),
         }
+    }
+
+    fn copy_periodic_ring(
+        out: &mut Vec<u8>,
+        frame_out_start: usize,
+        ring: &mut RingWindow,
+        remaining: &mut u64,
+        offset: usize,
+        match_length: usize,
+    ) -> R<()> {
+        if (match_length as u64) > *remaining {
+            return out_size();
+        }
+        let out_before = out.len();
+        out.reserve(match_length);
+        let mut left = if out_before - frame_out_start >= offset {
+            match_length
+        } else {
+            if offset > ring.len() {
+                return corruption();
+            }
+            let first_copy = match_length.min(offset);
+            ring.copy_back_to_vec(offset, first_copy, out);
+            match_length - first_copy
+        };
+        let mut period = offset;
+        while left > 0 {
+            let cur_end = out.len();
+            let copy_len = left.min(period);
+            out.extend_from_within(cur_end - period..cur_end - period + copy_len);
+            left -= copy_len;
+            period += copy_len;
+        }
+        ring.push_slice(&out[out_before..]);
+        *remaining -= match_length as u64;
+        Ok(())
     }
 }
 
@@ -761,7 +1070,7 @@ pub(crate) struct FrameHeader {
 #[derive(Default)]
 struct FrameContext {
     header: FrameHeader,
-    current_total_output: usize,
+    current_total_output: u64,
     literals_dtable: HufDtable,
     ll_dtable: FseDtable,
     ml_dtable: FseDtable,
@@ -778,14 +1087,28 @@ struct DecompressScratch {
     weights_buf: Vec<u8>,
 }
 
+/// Prebuilt compressor-side entropy tables extracted from a formatted RFC 8878 [`Dictionary`].
+#[derive(Clone)]
+pub(crate) struct DictCompressEntropy {
+    pub(crate) huf_ctable: Option<(super::huf_compress::HufCTable, bool)>,
+    pub(crate) of_ctable: super::fse_compress::FseCTable,
+    pub(crate) of_all_default_present: bool,
+    pub(crate) ml_ctable: super::fse_compress::FseCTable,
+    pub(crate) ml_all_present: bool,
+    pub(crate) ll_ctable: super::fse_compress::FseCTable,
+    pub(crate) ll_all_present: bool,
+}
+
 /// The parsed contents of a dictionary: `dictionary_t`. This includes Huffman and FSE tables
-/// used for decoding and data on offsets. [`Dictionary::default`] is the one that is none.
+/// used for compression and decoding, plus raw content and repeat offsets.
+/// [`Dictionary::default`] is the one that is none.
 #[derive(Clone, Default)]
 pub struct Dictionary {
     literals_dtable: HufDtable,
     ll_dtable: FseDtable,
     ml_dtable: FseDtable,
     of_dtable: FseDtable,
+    c_entropy: Option<alloc::boxed::Box<DictCompressEntropy>>,
     content: Vec<u8>,
     has_content: bool,
     previous_offsets: [u64; 3],
@@ -1182,8 +1505,15 @@ fn decode_data_frame(
 ) -> R<()> {
     init_frame_context(&mut scratch.ctx, input, dict)?;
 
+    if scratch.ctx.header.window_size > options.max_window_bytes() as u64 {
+        return error(
+            DecompressErrorKind::CorruptedInput,
+            "Frame window size exceeds configured limit",
+        );
+    }
+
     if let Some(fcs) = scratch.ctx.header.frame_content_size
-        && fcs > out.remaining() as u64
+        && fcs > out.remaining()
     {
         return out_size();
     }
@@ -1205,7 +1535,6 @@ fn init_frame_context(ctx: &mut FrameContext, input: &mut IStream<'_>, dict: &Di
 }
 
 /// `parse_frame_header`
-#[cfg(feature = "std")]
 pub(crate) fn parse_frame_header_from_slice(header_bytes: &[u8]) -> R<FrameHeader> {
     let mut input = IStream::new(header_bytes);
     parse_frame_header(&mut input)
@@ -1301,13 +1630,13 @@ fn decompress_data(
                 // Raw_Block
                 let read_ptr = input.get_read_ptr(block_len)?;
                 out.extend_slice(read_ptr)?;
-                scratch.ctx.current_total_output += block_len;
+                scratch.ctx.current_total_output += block_len as u64;
             }
             1 => {
                 // RLE_Block
                 let read_ptr = input.get_read_ptr(1)?;
                 out.fill_bytes(block_len, read_ptr[0])?;
-                scratch.ctx.current_total_output += block_len;
+                scratch.ctx.current_total_output += block_len as u64;
             }
             2 => {
                 // Compressed_Block
@@ -1327,7 +1656,7 @@ fn decompress_data(
 
         if options.strict
             && let Some(fcs) = scratch.ctx.header.frame_content_size
-            && scratch.ctx.current_total_output as u64 > fcs
+            && scratch.ctx.current_total_output > fcs
         {
             return content_size_mismatch();
         }
@@ -1339,7 +1668,7 @@ fn decompress_data(
 
     if options.strict
         && let Some(fcs) = scratch.ctx.header.frame_content_size
-        && scratch.ctx.current_total_output as u64 != fcs
+        && scratch.ctx.current_total_output != fcs
     {
         return content_size_mismatch();
     }
@@ -1357,14 +1686,13 @@ fn decompress_data(
     Ok(())
 }
 
-/// Streaming block-by-block frame decoder used by [`crate::io::Decoder`].
-#[cfg(feature = "std")]
+/// Streaming block-by-block frame decoder used by [`crate::StreamDecompressor`] and
+/// `io::Decoder`.
 #[derive(Default)]
 pub(crate) struct StreamFrameDecoder {
     scratch: DecompressScratch,
 }
 
-#[cfg(feature = "std")]
 #[derive(Clone, Copy)]
 pub(crate) struct RawBlock<'a> {
     pub(crate) block_type: u8,
@@ -1372,7 +1700,6 @@ pub(crate) struct RawBlock<'a> {
     pub(crate) payload: &'a [u8],
 }
 
-#[cfg(feature = "std")]
 impl StreamFrameDecoder {
     pub(crate) fn start_frame(&mut self, header: FrameHeader, dict: &Dictionary) -> R<()> {
         self.scratch.ctx.header = header;
@@ -1389,15 +1716,12 @@ impl StreamFrameDecoder {
         self.scratch.ctx.header
     }
 
-    pub(crate) fn current_total_output(&self) -> usize {
-        self.scratch.ctx.current_total_output
-    }
-
-    pub(crate) fn decode_block_into_vec(
+    pub(crate) fn decode_block_into_ring(
         &mut self,
         block: RawBlock<'_>,
         out_vec: &mut Vec<u8>,
-        remaining_limit: usize,
+        frame_out_start: usize,
+        ring: &mut RingWindow,
         dict: &Dictionary,
         strict: bool,
     ) -> R<()> {
@@ -1414,15 +1738,16 @@ impl StreamFrameDecoder {
         } else {
             &[]
         };
-        let mut out = OStream::from_vec(out_vec, remaining_limit);
+        let remaining_limit = u64::MAX - self.scratch.ctx.current_total_output;
+        let mut out = OStream::from_ring(out_vec, frame_out_start, ring, remaining_limit);
         match block_type {
             0 => {
                 out.extend_slice(payload)?;
-                self.scratch.ctx.current_total_output += block_len;
+                self.scratch.ctx.current_total_output += block_len as u64;
             }
             1 => {
                 out.fill_bytes(block_len, payload[0])?;
-                self.scratch.ctx.current_total_output += block_len;
+                self.scratch.ctx.current_total_output += block_len as u64;
             }
             2 => {
                 let mut block_stream = IStream::new(payload);
@@ -1433,26 +1758,64 @@ impl StreamFrameDecoder {
                     dict_content,
                     strict,
                 )?;
+                if block_stream.istream_len() != 0 {
+                    return corruption();
+                }
             }
             _ => return corruption(),
         }
-        if strict
-            && let Some(fcs) = self.scratch.ctx.header.frame_content_size
-            && self.scratch.ctx.current_total_output as u64 > fcs
+        if let Some(fcs) = self.scratch.ctx.header.frame_content_size
+            && self.scratch.ctx.current_total_output > fcs
         {
             return content_size_mismatch();
         }
         Ok(())
     }
 
-    pub(crate) fn finish_frame(&self, strict: bool) -> R<()> {
-        if strict
-            && let Some(fcs) = self.scratch.ctx.header.frame_content_size
-            && self.scratch.ctx.current_total_output as u64 != fcs
+    pub(crate) fn finish_frame(&self) -> R<()> {
+        if let Some(fcs) = self.scratch.ctx.header.frame_content_size
+            && self.scratch.ctx.current_total_output != fcs
         {
             return content_size_mismatch();
         }
         Ok(())
+    }
+}
+
+impl DecompressError {
+    pub(crate) const fn from_checksum_mismatch() -> Self {
+        DecompressError::new(
+            DecompressErrorKind::ChecksumMismatch,
+            "Content checksum did not match",
+        )
+    }
+
+    pub(crate) const fn from_unexpected_eof() -> Self {
+        DecompressError::new(
+            DecompressErrorKind::UnexpectedEof,
+            "Input buffer smaller than it should be or input is corrupted",
+        )
+    }
+
+    pub(crate) const fn from_window_too_large() -> Self {
+        DecompressError::new(
+            DecompressErrorKind::CorruptedInput,
+            "Frame window size exceeds configured limit",
+        )
+    }
+
+    pub(crate) const fn from_invalid_magic() -> Self {
+        DecompressError::new(
+            DecompressErrorKind::InvalidFrameMagic,
+            "Tried to decode non-ZSTD frame",
+        )
+    }
+
+    pub(crate) const fn from_corrupted() -> Self {
+        DecompressError::new(
+            DecompressErrorKind::CorruptedInput,
+            "Corruption detected while decompressing",
+        )
     }
 }
 
@@ -1618,7 +1981,7 @@ fn decode_huf_table(
         let weight_src = input.get_read_ptr(bytes)?;
 
         for i in 0..num_symbs {
-            weights[i] = if i % 2 == 0 {
+            weights[i] = if i.is_multiple_of(2) {
                 weight_src[i / 2] >> 4
             } else {
                 weight_src[i / 2] & 0xf
@@ -1809,9 +2172,9 @@ fn decode_and_execute_sequences(
     // Copy any leftover literals
     let leftover = litstream.istream_len();
     copy_literals(leftover, &mut litstream, out)?;
-    total_output += leftover;
+    total_output += leftover as u64;
 
-    if strict && total_output - block_start_output > ZSTD_BLOCK_SIZE_MAX {
+    if strict && total_output - block_start_output > ZSTD_BLOCK_SIZE_MAX as u64 {
         return corruption();
     }
 
@@ -1828,12 +2191,12 @@ fn execute_single_sequence(
     dict_content: &[u8],
     litstream: &mut IStream<'_>,
     out: &mut OStream<'_>,
-    total_output: &mut usize,
-    block_start_output: usize,
+    total_output: &mut u64,
+    block_start_output: u64,
     strict: bool,
 ) -> R<()> {
     let literals_size = copy_literals(seq.literal_length as usize, litstream, out)?;
-    *total_output += literals_size;
+    *total_output += literals_size as u64;
 
     let offset = compute_offset(seq, previous_offsets);
     if strict && offset == 0 {
@@ -1849,9 +2212,9 @@ fn execute_single_sequence(
         *total_output,
         out,
     )?;
-    *total_output += match_length;
+    *total_output += match_length as u64;
 
-    if strict && *total_output - block_start_output > ZSTD_BLOCK_SIZE_MAX {
+    if strict && *total_output - block_start_output > ZSTD_BLOCK_SIZE_MAX as u64 {
         return corruption();
     }
     Ok(())
@@ -2002,18 +2365,19 @@ fn execute_match_copy(
     dict_content: &[u8],
     offset: u64,
     mut match_length: usize,
-    total_output: usize,
+    total_output: u64,
     out: &mut OStream<'_>,
 ) -> R<()> {
     out.reserve_check(match_length)?;
-    if total_output as u64 <= window_size {
-        if offset > (total_output + dict_content.len()) as u64 {
+    if total_output <= window_size {
+        if offset > total_output.saturating_add(dict_content.len() as u64) {
             return corruption();
         }
 
-        if offset > total_output as u64 {
-            let dict_copy = (offset as usize - total_output).min(match_length);
-            let dict_offset = dict_content.len() - (offset as usize - total_output);
+        if offset > total_output {
+            let from_dict = (offset - total_output) as usize;
+            let dict_copy = from_dict.min(match_length);
+            let dict_offset = dict_content.len() - from_dict;
 
             out.extend_slice(&dict_content[dict_offset..dict_offset + dict_copy])?;
             match_length -= dict_copy;
@@ -2079,6 +2443,18 @@ pub fn frame_dict_id(frame: &[u8]) -> Result<Option<u32>, DecompressError> {
 /******* DICTIONARY PARSING ***************************************************/
 
 impl Dictionary {
+    /// Parses a formatted RFC 8878 Zstandard dictionary (`0xEC30A437` magic) or raw-content
+    /// dictionary (`>= 8` bytes). Alias for [`Dictionary::parse`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DecompressError`] if `src` is shorter than 8 bytes, or if `src` starts with
+    /// the Zstandard dictionary magic number (`0xEC30A437`) and has malformed entropy tables or
+    /// repeat offsets.
+    pub fn new(src: &[u8]) -> Result<Dictionary, DecompressError> {
+        Self::parse(src)
+    }
+
     /// A dictionary out of its bytes: `parse_dictionary`. Bytes that do not begin as a
     /// dictionary with tables does are a dictionary of content alone.
     ///
@@ -2108,10 +2484,29 @@ impl Dictionary {
         dict.id = input.read_bits(32)? as u32;
 
         let mut weights_buf = Vec::new();
-        decode_huf_table(&mut dict.literals_dtable, &mut weights_buf, &mut input)?;
-        decode_seq_table(&mut dict.of_dtable, &mut input, SeqPart::Offset, 2)?;
-        decode_seq_table(&mut dict.ml_dtable, &mut input, SeqPart::MatchLength, 2)?;
-        decode_seq_table(&mut dict.ll_dtable, &mut input, SeqPart::LiteralLength, 2)?;
+        let (huf_bits, huf_max_bits) =
+            decode_huf_table_with_bits(&mut dict.literals_dtable, &mut weights_buf, &mut input)?;
+        let (of_ctable, of_all_default_present) = decode_dict_fse_table(
+            &mut dict.of_dtable,
+            &mut input,
+            8,
+            super::zstd_compress_sequences::MAX_OFF,
+            super::zstd_compress_sequences::DEFAULT_MAX_OFF as usize,
+        )?;
+        let (ml_ctable, ml_all_present) = decode_dict_fse_table(
+            &mut dict.ml_dtable,
+            &mut input,
+            9,
+            super::zstd_compress_sequences::MAX_ML,
+            super::zstd_compress_sequences::MAX_ML as usize,
+        )?;
+        let (ll_ctable, ll_all_present) = decode_dict_fse_table(
+            &mut dict.ll_dtable,
+            &mut input,
+            9,
+            super::zstd_compress_sequences::MAX_LL,
+            super::zstd_compress_sequences::MAX_LL as usize,
+        )?;
 
         dict.previous_offsets[0] = input.read_bits(32)?;
         dict.previous_offsets[1] = input.read_bits(32)?;
@@ -2127,6 +2522,21 @@ impl Dictionary {
         }
 
         init_dictionary_content(&mut dict, &mut input)?;
+        if dict.id != 0 {
+            let huf_ctable = super::huf_compress::build_ctable_from_bits(
+                &huf_bits.0[..huf_bits.1],
+                huf_max_bits as u32,
+            );
+            dict.c_entropy = Some(alloc::boxed::Box::new(DictCompressEntropy {
+                huf_ctable,
+                of_ctable,
+                of_all_default_present,
+                ml_ctable,
+                ml_all_present,
+                ll_ctable,
+                ll_all_present,
+            }));
+        }
         Ok(dict)
     }
 
@@ -2142,6 +2552,148 @@ impl Dictionary {
     pub fn as_content(&self) -> &[u8] {
         &self.content
     }
+
+    pub(crate) const fn previous_offsets(&self) -> [u64; 3] {
+        self.previous_offsets
+    }
+
+    pub(crate) fn compress_entropy(&self) -> Option<&DictCompressEntropy> {
+        self.c_entropy.as_deref()
+    }
+}
+
+fn decode_huf_table_with_bits(
+    dtable: &mut HufDtable,
+    weights_buf: &mut Vec<u8>,
+    input: &mut IStream<'_>,
+) -> R<(([u8; HUF_MAX_SYMBS], usize), i32)> {
+    dtable.clear();
+    let header = input.read_bits(8)? as u8;
+    let mut weights = [0u8; HUF_MAX_SYMBS];
+    let num_symbs;
+    if header >= 128 {
+        num_symbs = usize::from(header) - 127;
+        let bytes = num_symbs.div_ceil(2);
+        let weight_src = input.get_read_ptr(bytes)?;
+        for i in 0..num_symbs {
+            weights[i] = if i.is_multiple_of(2) {
+                weight_src[i / 2] >> 4
+            } else {
+                weight_src[i / 2] & 0xf
+            };
+        }
+    } else {
+        let mut fse_stream = input.make_sub_istream(usize::from(header))?;
+        weights_buf.clear();
+        let mut weight_stream = OStream::from_vec(weights_buf, HUF_MAX_SYMBS);
+        fse_decode_hufweights(&mut weight_stream, &mut fse_stream)?;
+        num_symbs = weights_buf.len();
+        weights[..num_symbs].copy_from_slice(weights_buf);
+    }
+    if num_symbs + 1 > HUF_MAX_SYMBS {
+        return error(
+            DecompressErrorKind::CorruptedInput,
+            "Too many symbols for Huffman",
+        );
+    }
+    let mut bits = [0u8; HUF_MAX_SYMBS];
+    let mut weight_sum = 0u64;
+    for &weight in &weights[..num_symbs] {
+        if usize::from(weight) > HUF_MAX_BITS {
+            return corruption();
+        }
+        weight_sum += if weight > 0 { 1u64 << (weight - 1) } else { 0 };
+    }
+    let max_bits = highest_set_bit(weight_sum) + 1;
+    let left_over = (1u64 << max_bits) - weight_sum;
+    if left_over & (left_over - 1) != 0 {
+        return corruption();
+    }
+    let last_weight = highest_set_bit(left_over) + 1;
+    for i in 0..num_symbs {
+        bits[i] = if weights[i] > 0 {
+            (max_bits + 1 - i32::from(weights[i])) as u8
+        } else {
+            0
+        };
+    }
+    bits[num_symbs] = (max_bits + 1 - last_weight) as u8;
+    huf_init_dtable(dtable, &bits[..=num_symbs])?;
+    Ok(((bits, num_symbs + 1), max_bits))
+}
+
+fn decode_dict_fse_table(
+    dtable: &mut FseDtable,
+    input: &mut IStream<'_>,
+    max_accuracy_log: i32,
+    max_symbol_cap: u32,
+    full_coverage_max_sym: usize,
+) -> R<(super::fse_compress::FseCTable, bool)> {
+    dtable.clear();
+    let accuracy_log = 5 + input.read_bits(4)? as i32;
+    if accuracy_log > max_accuracy_log {
+        return error(
+            DecompressErrorKind::CorruptedInput,
+            "FSE accuracy too large",
+        );
+    }
+    let mut remaining = 1i32 << accuracy_log;
+    let mut frequencies = [0i16; FSE_MAX_SYMBS];
+    let mut symb = 0;
+    while remaining > 0 && symb < FSE_MAX_SYMBS {
+        let bits = highest_set_bit((remaining + 1) as u64) + 1;
+        let mut val = input.read_bits(bits)? as u16;
+        let lower_mask = (1u16 << (bits - 1)) - 1;
+        let threshold = ((1u32 << bits) - 1 - (remaining + 1) as u32) as u16;
+        if (val & lower_mask) < threshold {
+            input.rewind_bits(1)?;
+            val &= lower_mask;
+        } else if val > lower_mask {
+            val = val.wrapping_sub(threshold);
+        }
+        let proba = (val as i16).wrapping_sub(1);
+        remaining -= i32::from(proba).abs();
+        frequencies[symb] = proba;
+        symb += 1;
+        if proba == 0 {
+            let mut repeat = input.read_bits(2)?;
+            loop {
+                for _ in 0..repeat {
+                    if symb >= FSE_MAX_SYMBS {
+                        break;
+                    }
+                    frequencies[symb] = 0;
+                    symb += 1;
+                }
+                if repeat == 3 {
+                    repeat = input.read_bits(2)?;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    input.align_stream()?;
+    if remaining != 0 || symb == 0 || symb >= FSE_MAX_SYMBS {
+        return corruption();
+    }
+    fse_init_dtable(dtable, &frequencies[..symb], accuracy_log)?;
+    let mut ctable = super::fse_compress::FseCTable::new(max_accuracy_log as u32, max_symbol_cap);
+    let max_sv = ((symb - 1) as u32).min(max_symbol_cap);
+    if (symb - 1) as u32 <= max_symbol_cap {
+        super::fse_compress::build_ctable(
+            &mut ctable,
+            &frequencies[..symb],
+            max_sv,
+            accuracy_log as u32,
+        );
+    }
+    let all_present = symb > full_coverage_max_sym
+        && (symb - 1) as u32 <= max_symbol_cap
+        && frequencies[..=full_coverage_max_sym]
+            .iter()
+            .all(|&f| f != 0);
+    Ok((ctable, all_present))
 }
 
 /// `init_dictionary_content`

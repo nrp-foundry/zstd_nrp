@@ -8,8 +8,8 @@
 
 use super::common::{read32, read64};
 use super::zstd_compress::{
-    HASH_READ_SIZE, K_SEARCH_STRENGTH, MatchState, REPCODE1_TO_OFFBASE, SeqStore,
-    ZSTD_WINDOW_START_INDEX, count, get_lowest_prefix_index, hash_ptr, offset_to_offbase,
+    HASH_READ_SIZE, K_SEARCH_STRENGTH, MatchState, REPCODE1_TO_OFFBASE, SeqStore, count,
+    get_lowest_prefix_index, hash_ptr, offset_to_offbase,
 };
 
 /// What ends the search for a match from one place.
@@ -37,8 +37,8 @@ pub(crate) fn compress_block_double_fast(
     istart: usize,
     src_size: usize,
 ) -> usize {
-    const BASE: usize = ZSTD_WINDOW_START_INDEX as usize;
     const K_STEP_INCR: usize = 1 << K_SEARCH_STRENGTH;
+    let base = ms.window.base as usize;
     // (The original has one copy of the function per minimum match.)
     let mls = match ms.cparams.min_match {
         m @ 5..=7 => m,
@@ -47,12 +47,12 @@ pub(crate) fn compress_block_double_fast(
     let h_bits_l = ms.cparams.hash_log;
     let h_bits_s = ms.cparams.chain_log;
     let window_log = ms.cparams.window_log;
-    // `base + index` is `index - BASE` here, and `ptr - base` is `ptr + BASE`.
+    // `base + index` is `index - base` here, and `ptr - base` is `ptr + base`.
     let mut anchor = istart;
-    let end_index = (istart + BASE + src_size) as u32;
+    let end_index = (istart + base + src_size) as u32;
     // presumes that, if there is a dictionary, it must be using Attach mode
     let prefix_lowest_index = get_lowest_prefix_index(ms, end_index, window_log);
-    let prefix_lowest = prefix_lowest_index as usize - BASE;
+    let prefix_lowest = prefix_lowest_index as usize - base;
     let iend = istart + src_size;
     // `ilimit` is `iend - HASH_READ_SIZE`, which can be before the block: the comparisons
     // with it have the eight bytes on the other side.
@@ -66,7 +66,7 @@ pub(crate) fn compress_block_double_fast(
     // init
     ip += usize::from(ip == prefix_lowest);
     {
-        let current = (ip + BASE) as u32;
+        let current = (ip + base) as u32;
         let window_low = get_lowest_prefix_index(ms, current, window_log);
         let max_rep = current - window_low;
         if offset_2 > max_rep {
@@ -94,7 +94,7 @@ pub(crate) fn compress_block_double_fast(
 
         let mut hl0 = hash_ptr(src, ip, h_bits_l, 8); // the long hash at ip
         let mut idxl0 = hash_long[hl0]; // the long match index for ip
-        let mut matchl0 = (idxl0 as usize).wrapping_sub(BASE); // the long match for ip
+        let mut matchl0 = (idxl0 as usize).wrapping_sub(base); // the long match for ip
         let mut hl1 = 0usize; // the long hash at ip1
         let mut idxl1 = 0u32; // the long match index for ip1
         let mut matchl1 = 0usize; // the long match for ip1
@@ -107,8 +107,8 @@ pub(crate) fn compress_block_double_fast(
         let found = loop {
             let hs0 = hash_ptr(src, ip, h_bits_s, mls);
             let idxs0 = hash_small[hs0];
-            curr = (ip + BASE) as u32;
-            matchs0 = (idxs0 as usize).wrapping_sub(BASE);
+            curr = (ip + base) as u32;
+            matchs0 = (idxs0 as usize).wrapping_sub(base);
 
             hash_long[hl0] = curr; // update the hash tables
             hash_small[hs0] = curr;
@@ -141,7 +141,7 @@ pub(crate) fn compress_block_double_fast(
             }
 
             idxl1 = hash_long[hl1];
-            matchl1 = (idxl1 as usize).wrapping_sub(BASE);
+            matchl1 = (idxl1 as usize).wrapping_sub(base);
 
             // Same optimization as matchl0 above.
             if idxs0 >= prefix_lowest_index && read32(src, matchs0) == read32(src, ip) {
@@ -204,7 +204,7 @@ pub(crate) fn compress_block_double_fast(
                 if step < 4 {
                     // It is safe to write this value back to the hashtable, because the
                     // match is at least 4 bytes long, so the next search starts after ip1.
-                    hash_long[hl1] = (ip1 + BASE) as u32;
+                    hash_long[hl1] = (ip1 + base) as u32;
                 }
 
                 seq_store.store_seq(
@@ -227,11 +227,11 @@ pub(crate) fn compress_block_double_fast(
             // Done after iLimit test, as candidates could be > iend-8.
             {
                 let index_to_insert = curr + 2;
-                let pos = index_to_insert as usize - BASE;
+                let pos = index_to_insert as usize - base;
                 hash_long[hash_ptr(src, pos, h_bits_l, 8)] = index_to_insert;
-                hash_long[hash_ptr(src, ip - 2, h_bits_l, 8)] = (ip - 2 + BASE) as u32;
+                hash_long[hash_ptr(src, ip - 2, h_bits_l, 8)] = (ip - 2 + base) as u32;
                 hash_small[hash_ptr(src, pos, h_bits_s, mls)] = index_to_insert;
-                hash_small[hash_ptr(src, ip - 1, h_bits_s, mls)] = (ip - 1 + BASE) as u32;
+                hash_small[hash_ptr(src, ip - 1, h_bits_s, mls)] = (ip - 1 + base) as u32;
             }
 
             // Check immediate repeat codes.
@@ -242,8 +242,8 @@ pub(crate) fn compress_block_double_fast(
                 // Store the sequence.
                 let r_length = count(src, ip + 4, ip + 4 - offset_2 as usize, iend) + 4;
                 core::mem::swap(&mut offset_1, &mut offset_2); // swap offset_2 <=> offset_1
-                hash_small[hash_ptr(src, ip, h_bits_s, mls)] = (ip + BASE) as u32;
-                hash_long[hash_ptr(src, ip, h_bits_l, 8)] = (ip + BASE) as u32;
+                hash_small[hash_ptr(src, ip, h_bits_s, mls)] = (ip + base) as u32;
+                hash_long[hash_ptr(src, ip, h_bits_l, 8)] = (ip + base) as u32;
                 seq_store.store_seq(src, anchor, 0, REPCODE1_TO_OFFBASE, r_length);
                 ip += r_length;
                 anchor = ip;

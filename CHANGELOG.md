@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0
+
+- **Bounded-window streaming and dictionary training.** Added `StreamCompressor` and
+  `StreamDecompressor`, which handle inputs of any size in memory bounded by the window, in
+  `#![no_std]` + `alloc`; `io::Encoder` and `io::Decoder` now sit on top of them. Added
+  dictionary training (`Dictionary::train`, `Dictionary::from_samples`) and the
+  `streaming_and_dict` example. Output under default options is unchanged.
+
+- **`#![no_std]` targets checked in CI, and fuzzing.** CI now builds with default features
+  off for `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. Added `cargo fuzz` targets
+  (`fuzz/`) and a `fuzz_smoke` test, and docs.rs now builds with every feature.
+
+- The repository moved to <https://github.com/nrp-foundry/zstd_nrp>.
+
 ## 0.3.0
 
 - **Frame options, XXH64 checksums, multi-frame streams and `std::io` adapters.** Added
@@ -66,5 +80,5 @@
 
 ## 0.1.0
 
-- First release: the port of zstd's compressor and of its reference decoder, moved out of [rustbcx](https://github.com/OctoKeights/rustbcx), where
+- First release: the port of zstd's compressor and of its reference decoder, moved out of [rustbcx](https://github.com/nrp-foundry/rustbcx), where
   it was `rustbcx::zstd`.
